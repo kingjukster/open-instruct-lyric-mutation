@@ -18,9 +18,21 @@ results
 models
 wandb
 data/*
+!data/raw_lyric_mutations.jsonl
+!data/lyric_mutation_sft.jsonl
+!data/lyric_mutation_train.jsonl
+!data/lyric_mutation_eval.jsonl
+!data/lyric_mutation_tiny.jsonl
+!data/lyric_mutation_test_prompts.jsonl
 # !data/processed
 output/
 configs/beaker_configs/auto_created
+
+# Keep RunPod Flash deploy from importing local one-off helper scripts.
+append_bucket_examples.py
+split_lyric_mutation_data.py
+scripts/add_metadata.py
+scripts/add_metadata_from_wandb.py
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

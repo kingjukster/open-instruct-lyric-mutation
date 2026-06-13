@@ -1,0 +1,32 @@
+model_name_or_path: EleutherAI/pythia-14m
+model_revision: main
+tokenizer_name: EleutherAI/pythia-14m
+use_slow_tokenizer: false
+use_lora: true
+lora_rank: 64
+lora_alpha: 16
+lora_dropout: 0.1
+dataset_mixer_list:
+  - data/lyric_mutation_sft.jsonl
+  - "1.0"
+dataset_mixer_list_splits:
+  - train
+dataset_transform_fn:
+  - sft_tulu_tokenize_and_truncate_v1
+  - sft_tulu_filter_v1
+max_seq_length: 4096
+preprocessing_num_workers: 1
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 8
+learning_rate: 1.0e-04
+lr_scheduler_type: linear
+warmup_ratio: 0.03
+weight_decay: 0.0
+num_train_epochs: 3
+output_dir: output/lyric_mutation_lora/
+with_tracking: false
+logging_steps: 1
+add_bos: true
+dataset_skip_cache: true
+checkpointing_steps: epoch
+keep_last_n_checkpoints: 1

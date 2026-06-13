@@ -1,0 +1,5 @@
+*
+!.flash_root
+!.gitignore
+!README.md
+!worker.py
