@@ -1,32 +1,37 @@
-model_name_or_path: EleutherAI/pythia-14m
+model_name_or_path: Qwen/Qwen3-0.6B
 model_revision: main
-tokenizer_name: EleutherAI/pythia-14m
+tokenizer_name: Qwen/Qwen3-0.6B
 use_slow_tokenizer: false
 use_lora: true
-lora_rank: 64
-lora_alpha: 16
-lora_dropout: 0.1
+use_qlora: true
+use_8bit_optimizer: true
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0.05
 dataset_mixer_list:
-  - data/lyric_mutation_sft.jsonl
+  - data/lyric_mutation_train.jsonl
   - "1.0"
 dataset_mixer_list_splits:
   - train
 dataset_transform_fn:
   - sft_tulu_tokenize_and_truncate_v1
   - sft_tulu_filter_v1
-max_seq_length: 4096
-preprocessing_num_workers: 1
-per_device_train_batch_size: 2
-gradient_accumulation_steps: 8
+max_seq_length: 768
+preprocessing_num_workers: 6
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
 learning_rate: 1.0e-04
 lr_scheduler_type: linear
 warmup_ratio: 0.03
 weight_decay: 0.0
 num_train_epochs: 3
-output_dir: output/lyric_mutation_lora/
+output_dir: outputs/lyric_mutation_local_qlora/
 with_tracking: false
 logging_steps: 1
 add_bos: true
-dataset_skip_cache: true
+dataset_cache_mode: local
+dataset_local_cache_dir: outputs/dataset_cache
 checkpointing_steps: epoch
 keep_last_n_checkpoints: 1
+gradient_checkpointing: true
+low_cpu_mem_usage: true

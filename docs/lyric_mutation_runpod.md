@@ -1,7 +1,10 @@
 # Lyric Mutation RunPod Smoke Workflow
 
-Local Windows is for data prep only. Tiny-overfit training should run remotely on GPU through a RunPod Flash worker
-that lives in a minimal Flash project inside this repo:
+This is a legacy remote smoke workflow. Prefer the local CUDA path in `docs/lyric_mutation_dataset.md` unless you
+explicitly need a RunPod/Flash fallback. Local training and generation are the default for this workspace and should be
+optimized for the RTX 5070-class 12 GB GPU.
+
+The remote fallback uses a RunPod Flash worker that lives in a minimal Flash project inside this repo:
 
 ```text
 C:\Users\kingj\projects\olmo\open-instruct\runpod_flash_lyric_mutation\worker.py
@@ -126,8 +129,23 @@ Invoke-RestMethod `
   -Body $body
 ```
 
-`mode = "direct"` uses the deterministic fallback engine. `mode = "adapter"` and `mode = "hybrid"` are reserved for
-the trained adapter path and currently return a clear `not_configured` response until adapter generation is wired in.
+`mode = "direct"` uses the deterministic fallback engine. `mode = "hybrid"` runs a CPU-only genetic search over the
+deterministic engine, using recursive mutation, minimax-style critic scoring, alpha-beta-style pruning, and elite
+retention to keep the best candidate. `mode = "adapter"` is reserved for the trained adapter path and currently returns a
+clear `not_configured` response until adapter generation is wired in.
+
+Optional hybrid controls:
+
+```json
+{
+  "search_population_size": 10,
+  "search_generations": 3,
+  "search_elite_count": 3,
+  "mutation_depth": 2,
+  "candidate_budget": 30,
+  "search_seed": 42
+}
+```
 
 ## Dry Run
 

@@ -64,13 +64,22 @@ def torch_cuda_status() -> str:
         torch = importlib.import_module("torch")
     except Exception as e:
         return f"torch unavailable ({e})"
-    return f"available={torch.cuda.is_available()}, device_count={torch.cuda.device_count()}"
+    if not torch.cuda.is_available():
+        return f"available=False, device_count={torch.cuda.device_count()}"
+    return (
+        f"available=True, device_count={torch.cuda.device_count()}, "
+        f"device_name={torch.cuda.get_device_name(0)}, "
+        f"torch={torch.__version__}, cuda={torch.version.cuda}, "
+        f"bf16_supported={torch.cuda.is_bf16_supported()}"
+    )
 
 
 def recommended_command() -> str:
     return (
         "powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_tiny.ps1\n"
-        "powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_tiny.ps1 -Run"
+        "powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_tiny.ps1 -Run\n"
+        "powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_local.ps1\n"
+        "powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_local.ps1 -Run"
     )
 
 

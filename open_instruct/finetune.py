@@ -73,6 +73,14 @@ from open_instruct.utils import (
 logger = get_logger(__name__)
 
 
+def configure_local_cuda_speedups() -> None:
+    if not torch.cuda.is_available():
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+
 @dataclass
 class FlatArguments:
     """
@@ -364,6 +372,7 @@ def _create_scheduler(args: FlatArguments, optimizer, num_training_steps: int):
 
 
 def main(args: FlatArguments, tc: TokenizerConfig):
+    configure_local_cuda_speedups()
     # ------------------------------------------------------------
     # Initialize the accelerator. We will let the accelerator handle device placement for us in this example.
     # If we're using tracking, we also need to initialize it here and it will by default pick up all supported trackers

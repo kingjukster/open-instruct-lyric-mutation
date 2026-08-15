@@ -10,14 +10,22 @@ import argparse
 import asyncio
 import importlib
 import json
+import random
 import subprocess
 import traceback
 from typing import Any
 
 try:
     from runpod_flash import Endpoint, GpuType
-except ImportError as exc:  # pragma: no cover - only hit before setup
-    raise SystemExit("runpod-flash is not installed. Run: pip install runpod-flash") from exc
+except ImportError:  # pragma: no cover - local helper imports should not need RunPod Flash
+    class GpuType:
+        NVIDIA_GEFORCE_RTX_4090 = "NVIDIA_GEFORCE_RTX_4090"
+
+    def Endpoint(*_args, **_kwargs):
+        def decorator(func):
+            return func
+
+        return decorator
 
 
 MIN_WORDS_PER_BAR = 6
@@ -116,13 +124,19 @@ async def run_lyric_mutation_smoke(job_config: dict[str, Any] | None = None) -> 
                 "mode": mode,
                 "mutation": mutate_bars(job_config),
             }
-        if mode in {"adapter", "hybrid"}:
+        if mode == "hybrid":
+            return {
+                **get_gpu_info(),
+                "mode": mode,
+                "mutation": hybrid_mutate_bars(job_config),
+            }
+        if mode == "adapter":
             return {
                 **get_gpu_info(),
                 "mode": mode,
                 "mode_status": "not_configured",
                 "error": (
-                    f"{mode} mode is reserved for the trained adapter path. "
+                    "adapter mode is reserved for the trained adapter path. "
                     "Deploy adapter generation config before using it."
                 ),
             }
@@ -248,7 +262,7 @@ def mutate_bars(job_config: dict[str, Any]) -> dict[str, Any]:
     if not operators:
         operators = ["specificity_boost", "rhyme_scheme_extend", "setup_punchline"]
 
-    selected_start, selected_end = select_span(input_bars)
+    selected_start, selected_end = requested_span(controls, len(input_bars)) or select_span(input_bars)
     output_count = min(controls["output_bars"], MAX_OUTPUT_BARS)
     selected_seed = " ".join(input_bars[selected_start : selected_end + 1])
     full_seed = " ".join(input_bars)
@@ -287,6 +301,336 @@ def mutate_bars(job_config: dict[str, Any]) -> dict[str, Any]:
             "risk": metrics["risk"],
         },
     }
+
+
+def hybrid_mutate_bars(job_config: dict[str, Any]) -> dict[str, Any]:
+    """Run a CPU-only GA/minimax search over deterministic mutation candidates."""
+    input_bars = clean_bars(job_config["input_bars"])
+    controls = normalize_controls(job_config.get("controls"))
+    seed = int(job_config.get("seed", controls.get("search_seed", 42)))
+    rng = random.Random(seed)
+    population_size = max(2, min(40, int(controls.get("search_population_size", 10))))
+    generations = max(1, min(12, int(controls.get("search_generations", 3))))
+    elite_count = max(1, min(population_size, int(controls.get("search_elite_count", 3))))
+    mutation_depth = max(1, min(6, int(controls.get("mutation_depth", 2))))
+    candidate_budget = max(
+        population_size,
+        min(120, int(controls.get("candidate_budget", population_size * generations))),
+    )
+    operators = [str(operator) for operator in controls.get("operators", []) if str(operator).strip()]
+    if not operators:
+        operators = ["specificity_boost", "rhyme_scheme_extend", "setup_punchline"]
+
+    population = initialize_hybrid_population(input_bars, controls, operators, population_size, mutation_depth, rng)
+    best_candidate: dict[str, Any] | None = None
+    history = []
+    evaluated_candidates = 0
+    pruned_candidates = 0
+
+    for generation in range(generations):
+        scored_candidates = []
+        alpha = best_candidate["minimax_score"] if best_candidate else -1.0
+        for genome in sorted(population, key=hybrid_optimistic_bound, reverse=True):
+            if evaluated_candidates >= candidate_budget:
+                break
+            if best_candidate and hybrid_optimistic_bound(genome) + 0.08 < best_candidate["minimax_score"]:
+                pruned_candidates += 1
+                continue
+
+            result = render_hybrid_genome(input_bars, controls, genome)
+            scorecard = score_hybrid_result(result, input_bars, controls)
+            minimax_score, pruned_critics = hybrid_minimax_alpha_beta(scorecard, alpha=alpha, beta=1.0)
+            candidate = {
+                "generation": generation,
+                "genome": genome,
+                "result": result,
+                "scorecard": scorecard,
+                "minimax_score": minimax_score,
+                "pruned_critics": pruned_critics,
+            }
+            scored_candidates.append(candidate)
+            evaluated_candidates += 1
+            if best_candidate is None or candidate["minimax_score"] > best_candidate["minimax_score"]:
+                best_candidate = candidate
+                alpha = minimax_score
+
+        if not scored_candidates:
+            break
+
+        scored_candidates.sort(key=lambda candidate: candidate["minimax_score"], reverse=True)
+        history.append(
+            {
+                "generation": generation,
+                "best_minimax_score": round(scored_candidates[0]["minimax_score"], 4),
+                "best_overall_score": round(scored_candidates[0]["scorecard"]["overall"], 4),
+                "evaluated": len(scored_candidates),
+                "pruned_candidates": pruned_candidates,
+            }
+        )
+        if evaluated_candidates >= candidate_budget:
+            break
+        population = next_hybrid_generation(
+            scored_candidates,
+            input_bars,
+            controls,
+            operators,
+            population_size,
+            elite_count,
+            rng,
+        )
+
+    if best_candidate is None:
+        return mutate_bars(job_config)
+
+    best_result = dict(best_candidate["result"])
+    metadata = dict(best_result.get("metadata", {}))
+    metadata["hybrid_search"] = {
+        "algorithm": "genetic_recursive_mutation_minimax_alpha_beta",
+        "seed": seed,
+        "population_size": population_size,
+        "generations": generations,
+        "elite_count": elite_count,
+        "mutation_depth": mutation_depth,
+        "candidate_budget": candidate_budget,
+        "evaluated_candidates": evaluated_candidates,
+        "pruned_candidates": pruned_candidates,
+        "best_generation": best_candidate["generation"],
+        "best_genome": compact_hybrid_genome(best_candidate["genome"]),
+        "best_scorecard": best_candidate["scorecard"],
+        "history": history,
+    }
+    best_result["metadata"] = metadata
+    return best_result
+
+
+def initialize_hybrid_population(
+    input_bars: list[str],
+    controls: dict[str, Any],
+    operators: list[str],
+    population_size: int,
+    mutation_depth: int,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    selected_start, selected_end = requested_span(controls, len(input_bars)) or select_span(input_bars)
+    base_genome = {
+        "operators": operators[: min(3, len(operators))],
+        "selected_span": [selected_start, selected_end],
+        "mutation_rate": 0.35,
+        "mutation_depth": mutation_depth,
+        "novelty": level_to_float(controls.get("novelty"), 0.5),
+        "rhyme_density": level_to_float(controls.get("rhyme_density"), 0.5),
+        "persona_strength": 0.45 if controls.get("persona") else 0.0,
+    }
+    population = [base_genome]
+    while len(population) < population_size:
+        operator_count = rng.randint(1, max(1, min(4, len(operators))))
+        start = rng.randrange(len(input_bars))
+        width = rng.randrange(1, min(2, len(input_bars) - start) + 1)
+        population.append(
+            {
+                "operators": rng.sample(operators, operator_count),
+                "selected_span": [start, start + width - 1],
+                "mutation_rate": clamp_float(0.35 + rng.uniform(-0.12, 0.12)),
+                "mutation_depth": mutation_depth,
+                "novelty": clamp_float(level_to_float(controls.get("novelty"), 0.5) + rng.uniform(-0.2, 0.2)),
+                "rhyme_density": clamp_float(
+                    level_to_float(controls.get("rhyme_density"), 0.5) + rng.uniform(-0.2, 0.2)
+                ),
+                "persona_strength": clamp_float((0.45 if controls.get("persona") else 0.0) + rng.uniform(-0.15, 0.2)),
+            }
+        )
+    return population
+
+
+def next_hybrid_generation(
+    scored_candidates: list[dict[str, Any]],
+    input_bars: list[str],
+    controls: dict[str, Any],
+    operators: list[str],
+    population_size: int,
+    elite_count: int,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    elites = [dict(candidate["genome"]) for candidate in scored_candidates[:elite_count]]
+    parent_count = max(2, min(len(scored_candidates), elite_count * 2))
+    parents = [candidate["genome"] for candidate in scored_candidates[:parent_count]]
+    next_population = list(elites)
+    while len(next_population) < population_size:
+        parent_a, parent_b = rng.sample(parents, 2) if len(parents) > 1 else (parents[0], parents[0])
+        child = crossover_hybrid_genomes(parent_a, parent_b, rng)
+        child = recursive_mutate_hybrid_genome(
+            child,
+            input_bars,
+            controls,
+            operators,
+            rng,
+            depth=child["mutation_depth"],
+        )
+        next_population.append(child)
+    return next_population
+
+
+def crossover_hybrid_genomes(parent_a: dict[str, Any], parent_b: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    return {
+        "operators": list(parent_a["operators"] if rng.random() < 0.5 else parent_b["operators"]),
+        "selected_span": list(parent_a["selected_span"] if rng.random() < 0.5 else parent_b["selected_span"]),
+        "mutation_rate": (float(parent_a["mutation_rate"]) + float(parent_b["mutation_rate"])) / 2,
+        "mutation_depth": max(int(parent_a["mutation_depth"]), int(parent_b["mutation_depth"])),
+        "novelty": (float(parent_a["novelty"]) + float(parent_b["novelty"])) / 2,
+        "rhyme_density": (float(parent_a["rhyme_density"]) + float(parent_b["rhyme_density"])) / 2,
+        "persona_strength": (float(parent_a["persona_strength"]) + float(parent_b["persona_strength"])) / 2,
+    }
+
+
+def recursive_mutate_hybrid_genome(
+    genome: dict[str, Any],
+    input_bars: list[str],
+    controls: dict[str, Any],
+    operators: list[str],
+    rng: random.Random,
+    depth: int,
+) -> dict[str, Any]:
+    if depth <= 0:
+        return genome
+
+    mutated = dict(genome)
+    operator_list = list(mutated["operators"])
+    mutation_rate = float(mutated["mutation_rate"])
+    if rng.random() < mutation_rate:
+        action = rng.choice(["add_operator", "drop_operator", "shuffle_operator", "span", "novelty", "rhyme"])
+        if action == "add_operator":
+            choices = [operator for operator in operators if operator not in operator_list]
+            if choices:
+                operator_list.append(rng.choice(choices))
+        elif action == "drop_operator" and len(operator_list) > 1:
+            operator_list.pop(rng.randrange(len(operator_list)))
+        elif action == "shuffle_operator" and len(operator_list) > 1:
+            rng.shuffle(operator_list)
+        elif action == "span":
+            start = rng.randrange(len(input_bars))
+            width = rng.randrange(1, min(2, len(input_bars) - start) + 1)
+            mutated["selected_span"] = [start, start + width - 1]
+        elif action == "novelty":
+            mutated["novelty"] = clamp_float(float(mutated["novelty"]) + rng.uniform(-0.18, 0.18))
+        elif action == "rhyme":
+            mutated["rhyme_density"] = clamp_float(float(mutated["rhyme_density"]) + rng.uniform(-0.18, 0.18))
+
+    mutated["operators"] = operator_list[:4] or list(genome["operators"])
+    mutated["mutation_rate"] = clamp_float(mutation_rate * rng.uniform(0.85, 1.12))
+    if rng.random() < mutation_rate * 0.7:
+        return recursive_mutate_hybrid_genome(mutated, input_bars, controls, operators, rng, depth=depth - 1)
+    return mutated
+
+
+def render_hybrid_genome(input_bars: list[str], controls: dict[str, Any], genome: dict[str, Any]) -> dict[str, Any]:
+    candidate_controls = dict(controls)
+    candidate_controls["operators"] = genome["operators"]
+    candidate_controls["selected_span"] = genome["selected_span"]
+    candidate_controls["novelty"] = float_to_level(float(genome["novelty"]))
+    candidate_controls["rhyme_density"] = float_to_level(float(genome["rhyme_density"]))
+    return mutate_bars({"input_bars": input_bars, "controls": candidate_controls})
+
+
+def score_hybrid_result(result: dict[str, Any], input_bars: list[str], controls: dict[str, Any]) -> dict[str, Any]:
+    bars = result.get("mutated_bars", [])
+    metrics = result.get("metadata", {})
+    format_score = 1.0
+    failures = []
+    if not isinstance(bars, list) or not bars or not all(isinstance(bar, str) and bar.strip() for bar in bars):
+        format_score -= 0.5
+        failures.append("invalid_mutated_bars")
+    if len(bars) != int(controls.get("output_bars", 4)):
+        format_score -= 0.2
+        failures.append("wrong_output_bar_count")
+    if not valid_selected_spans(result.get("selected_spans"), len(input_bars)):
+        format_score -= 0.15
+        failures.append("invalid_selected_spans")
+    if has_duplicate_or_boilerplate_bars(bars):
+        failures.append("duplicate_or_boilerplate")
+
+    meaning_score = clamp_float(float(metrics.get("concept_overlap", 0.0)) * 1.2)
+    copy_score = clamp_float(
+        1.0
+        - float(metrics.get("phrase_copy_ratio", 0.0))
+        - max(0.0, float(metrics.get("lexical_copy_ratio", 0.0)) - 0.45)
+    )
+    avg_words = float(metrics.get("avg_words_per_bar", 0.0))
+    length_score = 1.0 - min(0.45, abs(avg_words - 9.0) / 18.0)
+    risk = float(metrics.get("risk", 0.0))
+    style_score = clamp_float(length_score - 0.45 * risk)
+    if has_duplicate_or_boilerplate_bars(bars):
+        style_score = min(style_score, 0.35)
+    if persona_overused_worker(bars, controls.get("persona")):
+        style_score = min(style_score, 0.55)
+        failures.append("persona_overused")
+    novelty_score = clamp_float(copy_score + 0.12 * level_to_float(controls.get("novelty"), 0.5))
+    overall = clamp_float(
+        0.28 * clamp_float(format_score)
+        + 0.28 * meaning_score
+        + 0.22 * style_score
+        + 0.14 * novelty_score
+        + 0.08 * copy_score
+    )
+    return {
+        "overall": overall,
+        "format": clamp_float(format_score),
+        "meaning": meaning_score,
+        "style": style_score,
+        "novelty": novelty_score,
+        "copy": copy_score,
+        "critics": {
+            "format": clamp_float(format_score),
+            "meaning": meaning_score,
+            "style": style_score,
+            "copy": copy_score,
+        },
+        "failures": sorted(set(failures)),
+    }
+
+
+def hybrid_minimax_alpha_beta(scorecard: dict[str, Any], alpha: float, beta: float) -> tuple[float, bool]:
+    worst_case = 1.0
+    pruned = False
+    for _critic, critic_score in sorted(scorecard["critics"].items(), key=lambda item: item[1]):
+        worst_case = min(worst_case, float(critic_score))
+        beta = min(beta, worst_case)
+        if beta <= alpha:
+            pruned = True
+            break
+    return clamp_float(0.65 * worst_case + 0.35 * float(scorecard["overall"])), pruned
+
+
+def hybrid_optimistic_bound(genome: dict[str, Any]) -> float:
+    operator_bonus = min(0.12, 0.03 * len(genome["operators"]))
+    depth_bonus = min(0.08, 0.03 * int(genome["mutation_depth"]))
+    balance_penalty = abs(float(genome["novelty"]) - float(genome["rhyme_density"])) * 0.08
+    return clamp_float(0.82 + operator_bonus + depth_bonus - balance_penalty)
+
+
+def compact_hybrid_genome(genome: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "operators": genome["operators"],
+        "selected_span": genome["selected_span"],
+        "mutation_rate": round(float(genome["mutation_rate"]), 3),
+        "mutation_depth": int(genome["mutation_depth"]),
+        "novelty": round(float(genome["novelty"]), 3),
+        "rhyme_density": round(float(genome["rhyme_density"]), 3),
+        "persona_strength": round(float(genome["persona_strength"]), 3),
+    }
+
+
+def requested_span(controls: dict[str, Any], bar_count: int) -> tuple[int, int] | None:
+    span = controls.get("selected_span") or controls.get("span")
+    if isinstance(span, dict):
+        start = span.get("start")
+        end = span.get("end")
+    elif isinstance(span, (list, tuple)) and len(span) == 2:
+        start, end = span
+    else:
+        return None
+    if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end < bar_count:
+        return start, end
+    return None
 
 
 def select_span(bars: list[str]) -> tuple[int, int]:
@@ -526,6 +870,72 @@ def ngrams(words: list[str], size: int) -> set[tuple[str, ...]]:
     if len(words) < size:
         return set()
     return {tuple(words[idx : idx + size]) for idx in range(len(words) - size + 1)}
+
+
+def valid_selected_spans(spans: Any, input_bar_count: int) -> bool:
+    if not isinstance(spans, list) or not spans:
+        return False
+    for span in spans:
+        if not isinstance(span, dict):
+            return False
+        start = span.get("start")
+        end = span.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end < input_bar_count:
+            return False
+    return True
+
+
+def has_duplicate_or_boilerplate_bars(bars: Any) -> bool:
+    if not isinstance(bars, list):
+        return True
+    normalized = [str(bar).strip().lower() for bar in bars if str(bar).strip()]
+    if len(normalized) != len(set(normalized)):
+        return True
+    joined = "\n".join(normalized)
+    boilerplate_phrases = ("as an ai", "i cannot", "i can't help", "here is", "here are")
+    return any(phrase in joined for phrase in boilerplate_phrases)
+
+
+def persona_overused_worker(bars: Any, persona: Any) -> bool:
+    if not persona or not isinstance(bars, list):
+        return False
+    joined = "\n".join(str(bar) for bar in bars).lower()
+    return joined.count(str(persona).lower()) > max(2, len(bars) // 2)
+
+
+def level_to_float(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    normalized = str(value).lower().replace("-", "_")
+    if "very_high" in normalized:
+        return 0.9
+    if "medium_high" in normalized:
+        return 0.68
+    if "high" in normalized:
+        return 0.75
+    if "medium_low" in normalized:
+        return 0.38
+    if "low" in normalized:
+        return 0.25
+    if "medium" in normalized:
+        return 0.5
+    return default
+
+
+def float_to_level(value: float) -> str:
+    if value >= 0.82:
+        return "very_high"
+    if value >= 0.62:
+        return "medium_high"
+    if value >= 0.42:
+        return "medium"
+    if value >= 0.28:
+        return "medium_low"
+    return "low"
+
+
+def clamp_float(value: float, minimum: float = 0.0, maximum: float = 1.0) -> float:
+    return min(maximum, max(minimum, value))
 
 
 def run_regression_suite() -> dict[str, Any]:

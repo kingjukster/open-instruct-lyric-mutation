@@ -90,18 +90,23 @@ five above.
      --n 20
    ```
 
-## Recommended Training Approach
+## Recommended Local Training Approach
 
-Start with a tiny overfit run before a real LoRA run. The goal is to prove that the dataset loads, tokenization works,
-training starts, loss decreases, and the adapter saves.
+Run lyric-mutation training locally by default. The recommended baseline is local CUDA QLoRA on the RTX 5070-class
+12 GB GPU: 4-bit quantization, bf16 mixed precision, bitsandbytes 8-bit optimizer state, local dataset cache,
+single-process Accelerate, and short sequence lengths for fast iteration.
 
-Suggested tiny run:
+Start with a tiny local smoke run before a real QLoRA run. The goal is to prove that the dataset loads, tokenization
+works, training starts, loss decreases, and the adapter saves without an OOM.
+
+Suggested tiny local run:
 
 - 20 examples
-- 3-5 epochs
-- LoRA rank 8 or 16
+- 40 max steps
+- QLoRA rank 16
 - learning rate around `1e-4` to `2e-4`
-- max sequence length 1024 or 2048
+- max sequence length 512
+- gradient accumulation 4
 
 Run preflight first:
 
@@ -121,8 +126,9 @@ Start the tiny run only when preflight looks good:
 powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_tiny.ps1 -Run
 ```
 
-The tiny launcher uses `open_instruct/finetune.py` through `accelerate launch`, `data/lyric_mutation_tiny.jsonl`, LoRA,
-`chat_template_name simple_chat`, and `outputs/lyric_mutation_tiny_overfit`.
+The tiny launcher uses `open_instruct/finetune.py` through local `accelerate launch`, `data/lyric_mutation_tiny.jsonl`,
+4-bit QLoRA, bf16 mixed precision, `chat_template_name simple_chat`, and `outputs/lyric_mutation_tiny_local_qlora`.
+It writes `command.txt`, `train.log`, and `run_summary.md` into the output directory.
 
 Expected success signs:
 
@@ -134,17 +140,30 @@ Expected success signs:
 Do not judge lyric quality from the 20-example tiny overfit. Use it only to check training-loop health and format
 obedience.
 
-After that works, train the MVP split:
+After that works, train the MVP split locally:
 
 - train file: `data/lyric_mutation_train.jsonl`
 - eval file: `data/lyric_mutation_eval.jsonl`
-- LoRA rank 16
+- QLoRA rank 16
 - LoRA alpha 32
 - LoRA dropout 0.05
 - learning rate `1e-4`
-- 5-10 epochs
-- max sequence length 2048
-- save each epoch
+- max sequence length 768
+- gradient accumulation 4
+- local dataset cache under `outputs/dataset_cache`
+- save each epoch or capped max steps for fast iteration
+
+Dry-run the full local command:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_local.ps1
+```
+
+Start the full local run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/train/train_lyric_mutation_local.ps1 -Run
+```
 
 Because the dataset is small, watch eval loss closely. If eval loss worsens while training loss keeps improving, stop
 earlier.
@@ -155,17 +174,29 @@ Create held-out generations after a tiny run:
 
 ```powershell
 python scripts/eval/run_lyric_mutation_test_prompts.py `
-  --model_name_or_path EleutherAI/pythia-14m `
-  --adapter_path outputs/lyric_mutation_tiny_overfit `
+  --model_name_or_path Qwen/Qwen3-0.6B `
+  --adapter_path outputs/lyric_mutation_tiny_local_qlora `
   --input_jsonl data/lyric_mutation_test_prompts.jsonl `
-  --output_jsonl outputs/lyric_mutation_tiny_overfit/generated_test_outputs.jsonl
+  --output_jsonl outputs/lyric_mutation_tiny_local_qlora/generated_test_outputs.jsonl `
+  --summary_md outputs/lyric_mutation_tiny_local_qlora/generation_summary.md `
+  --log_json outputs/lyric_mutation_tiny_local_qlora/generation_metrics.json
+```
+
+For a CPU-only search baseline that does not load a model, run the hybrid genetic/minimax search locally:
+
+```powershell
+python scripts/eval/run_lyric_mutation_hybrid_search.py `
+  --input_jsonl data/lyric_mutation_test_prompts.jsonl `
+  --output_jsonl outputs/lyric_mutation_hybrid/generated_test_outputs.jsonl `
+  --summary_md outputs/lyric_mutation_hybrid/run_summary.md `
+  --log_json outputs/lyric_mutation_hybrid/search_metrics.json
 ```
 
 After generation, evaluate rule-based format obedience before using an LLM judge:
 
 ```powershell
 python scripts/eval/evaluate_lyric_mutation_outputs.py `
-  --input_jsonl outputs/lyric_mutation_tiny_overfit/generated_test_outputs.jsonl
+  --input_jsonl outputs/lyric_mutation_tiny_local_qlora/generated_test_outputs.jsonl
 ```
 
 Each generated-output row should include:
@@ -184,6 +215,45 @@ Each generated-output row should include:
 
 The evaluator checks JSON parsing, output bar count, selected span range, allowed operators, non-empty bars, duplicate or
 boilerplate bars, and excessive persona repetition.
+
+## Hybrid Search Mode
+
+The repo also supports a CPU-only hybrid search layer for lyric mutation candidates. This does not train a model. It wraps
+candidate generation with:
+
+- genetic search over mutation plans, selected spans, novelty, rhyme density, and persona strength
+- recursive mutation for deeper local strategy changes
+- minimax-style scoring where rule-based critics act as the minimizing player
+- alpha-beta-style pruning so weak candidates stop receiving extra scoring work
+- elite retention so the best candidates survive each generation
+
+In the reusable implementation, see `open_instruct/lyric_mutation_search.py`. The RunPod Flash worker also has a
+self-contained `mode = "hybrid"` path so the minimal worker can run without importing the full repo package.
+
+Example direct payload control fields:
+
+```json
+{
+  "mode": "hybrid",
+  "input_bars": ["I keep a folded note inside my coat"],
+  "controls": {
+    "output_bars": 2,
+    "operators": ["specificity_boost", "rhyme_scheme_extend", "setup_punchline"],
+    "persona": "Blacklight",
+    "target_emotion": "quiet_grief",
+    "rhyme_density": "medium_high",
+    "search_population_size": 10,
+    "search_generations": 3,
+    "search_elite_count": 3,
+    "mutation_depth": 2,
+    "candidate_budget": 30,
+    "search_seed": 42
+  }
+}
+```
+
+The response metadata includes the best genome, per-generation score history, evaluated candidate count, pruned candidate
+count, and the rule-based scorecard used by the minimax critics.
 
 ## Balancing Notes
 
